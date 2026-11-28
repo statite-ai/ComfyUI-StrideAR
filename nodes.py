@@ -17,6 +17,20 @@ FPS = 16.0
 HIGH_VRAM_GIB = 75    # an "80 GB" H100 reports about 79.6 GiB
 _loaded = None        # (weights, low_vram, model): one model set stays loaded between runs
 _load_count = 0
+MISSING_PACKAGE = (
+    "StrideAR needs the `stridear` package, and ComfyUI-Manager does not install it because it pins exact library "
+    "versions, including torch. In a separate Python environment, from the ComfyUI folder, run:\n"
+    '    pip install -r requirements.txt "stridear[krea] @ git+https://github.com/statite-ai/StrideAR"\n'
+    "then restart ComfyUI. Full steps: https://github.com/statite-ai/ComfyUI-StrideAR#install"
+)
+
+
+def _has_stridear():
+    return importlib.util.find_spec("stridear") is not None
+
+
+if not _has_stridear():
+    logging.warning(MISSING_PACKAGE)
 
 
 def _pinned(tensor):
@@ -251,6 +265,8 @@ class StrideARGenerate:
         }}
 
     def generate(self, prompt, k, seconds, seed, weights, keep_loaded, low_vram_offload):
+        if not _has_stridear():
+            raise ModuleNotFoundError(MISSING_PACKAGE)
         from stridear import uniform_k
         from stridear.cli import blocks_for_seconds
         if not prompt.strip():
