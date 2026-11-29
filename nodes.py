@@ -4,7 +4,6 @@ import gc
 import importlib.util
 import logging
 import os
-import stat
 import sys
 import time
 
@@ -210,13 +209,6 @@ for _old in folder_paths.get_folder_paths("specar") if "specar" in folder_paths.
     folder_paths.add_model_folder_path("stridear", _old)
 
 
-def _plain_dir(entry):
-    # Symlinks and Windows junctions are skipped: they could lead outside models/stridear, even to a network share.
-    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-        return False
-    return not getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-
-
 def _weights_dirs():
     """Weights folders by name, from every models/stridear path (including extra_model_paths.yaml); the first path wins."""
     dirs = {}
@@ -224,7 +216,9 @@ def _weights_dirs():
         if os.path.isdir(root):
             with os.scandir(root) as entries:
                 for entry in entries:
-                    if _plain_dir(entry):
+                    # A symlinked folder counts: only someone with access to this machine can create one. A broken
+                    # link is skipped.
+                    if entry.is_dir():
                         dirs.setdefault(entry.name, entry.path)
     return dirs
 
