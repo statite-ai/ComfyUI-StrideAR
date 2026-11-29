@@ -12,11 +12,11 @@ git clone https://github.com/comfyanonymous/ComfyUI && cd ComfyUI
 python3.11 -m venv .venv-krea && source .venv-krea/bin/activate
 pip install -r requirements.txt "stridear[krea] @ git+https://github.com/statite-ai/StrideAR"
 git clone https://github.com/statite-ai/ComfyUI-StrideAR custom_nodes/ComfyUI-StrideAR
-stridear download --backbone krea --weights models/stridear/krea
+stridear download --backbone krea --all --weights models/stridear/krea
 python main.py
 ```
 
-`stridear` pins exact library versions, including torch, so use a separate environment. The download is about 50 GB.
+`stridear` pins exact library versions, including torch, so use a separate environment. The download is about 46 GB.
 
 ## Use
 
