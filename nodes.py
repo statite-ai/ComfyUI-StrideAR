@@ -15,20 +15,21 @@ import torch
 
 FPS = 16.0
 HIGH_VRAM_GIB = 75    # an "80 GB" H100 reports about 79.6 GiB
-_loaded = None        # (weights, low_vram, loaded models): one model set stays loaded between runs
+_loaded = None        # (weights, low_vram, backbone, loaded models): one model set stays loaded between runs
 _load_count = 0
 MIN_STRIDEAR = (0, 2, 0)
 MISSING_PACKAGE = (
     "StrideAR needs the `stridear` package, and ComfyUI-Manager does not install it because it pins exact library "
     "versions, including torch. In a separate Python environment, from the ComfyUI folder, run:\n"
     '    pip install -r requirements.txt "stridear[krea] @ git+https://github.com/statite-ai/StrideAR"\n'
-    "then restart ComfyUI. Full steps: https://github.com/statite-ai/ComfyUI-StrideAR#install"
+    "(for the LongLive node: stridear[longlive], in its own environment), then restart ComfyUI. "
+    "Full steps: https://github.com/statite-ai/ComfyUI-StrideAR#install"
 )
 OLD_PACKAGE = (
     "This StrideAR node needs `stridear` 0.2.0 or newer, and version {found} is installed. In the Python environment "
     "ComfyUI runs in, run:\n"
     '    pip install --upgrade "stridear[krea] @ git+https://github.com/statite-ai/StrideAR"\n'
-    "then restart ComfyUI."
+    "(stridear[longlive] in a LongLive environment), then restart ComfyUI."
 )
 
 
@@ -137,15 +138,20 @@ def _load_krea(weights, low_vram):
     return types.SimpleNamespace(models=models, t5_swap=t5_swap, embeds=(None, None))   # embeds: (prompt, its embeddings)
 
 
-def _model(weights, low_vram):
+def _load_longlive(weights):
+    from stridear.model_longlive import LongLiveStrideAR, Models
+    return LongLiveStrideAR(Models(weights))   # one KV cache shared by the 4-step and 2-step models
+
+
+def _model(weights, low_vram, backbone="krea"):
     global _loaded, _load_count
-    key = (weights, low_vram)
-    if _loaded and _loaded[:2] == key:
-        return _loaded[2]
+    key = (weights, low_vram, backbone)
+    if _loaded and _loaded[:3] == key:
+        return _loaded[3]
     _free()
     _load_count += 1
-    logging.info(f"StrideAR load #{_load_count}: {weights}, low_vram_offload={low_vram}")
-    model = _load_krea(weights, low_vram)
+    logging.info(f"StrideAR load #{_load_count}: {backbone}, {weights}, low_vram_offload={low_vram}")
+    model = _load_longlive(weights) if backbone == "longlive" else _load_krea(weights, low_vram)
     _loaded = (*key, model)
     return model
 
@@ -173,6 +179,12 @@ def _generate(model, prompt, anchors, blocks, seed, tick):
     return (torch.cat(frames, dim=1)[0].permute(0, 2, 3, 1) * 255).to(torch.uint8), session.all_latents
 
 
+def _generate_longlive(engine, prompt, anchors, blocks, seed, tick):
+    """Returns (uint8 frames [N, 720, 1280, 3], latents, seconds per block)."""
+    latents, frames, block_seconds = engine.generate(prompt, anchors, blocks, seed, block_callback=lambda block: tick())
+    return torch.from_numpy(frames), latents, block_seconds
+
+
 WEIGHTS_ROOT = os.path.join(folder_paths.models_dir, "stridear")
 folder_paths.add_model_folder_path("stridear", WEIGHTS_ROOT, is_default=True)
 # Weights downloaded under the old name (models/specar, or a `specar` entry in extra_model_paths.yaml) are still found.
@@ -195,19 +207,20 @@ def _weights_dirs():
     return dirs
 
 
-def _weights_choices():
-    # krea is always listed so a missing download gets a clear error.
-    return ["krea"] + sorted(set(_weights_dirs()) - {"krea"})
+def _weights_choices(default="krea"):
+    # The default folder is always listed so a missing download gets a clear error.
+    return [default] + sorted(set(_weights_dirs()) - {default})
 
 
-def _weights_path(name):
+def _weights_path(name, backbone="krea"):
     # Only a folder found by _weights_dirs reaches the loader, so a typed path or network share never does.
     path = _weights_dirs().get(name)
     if path is None:
-        if name != "krea":
+        if name != backbone:
             raise ValueError(f"Unknown StrideAR weights {name!r}; pick a folder under models/stridear")
-        path = os.path.join(WEIGHTS_ROOT, "krea")
-        raise FileNotFoundError(f"No weights in {path}. Run: stridear download --backbone krea --weights {path}")
+        path = os.path.join(WEIGHTS_ROOT, backbone)
+        flags = f"--backbone {backbone} --all" if backbone == "krea" else f"--backbone {backbone}"
+        raise FileNotFoundError(f"No weights in {path}. Run: stridear download {flags} --weights {path}")
     return path
 
 
@@ -269,10 +282,71 @@ class StrideARGenerate:
         return (frames.float() / 255.0, FPS)
 
 
+class StrideARGenerateLongLive:
+    """LongLive-2.0 5B: the 4-step model generates k blocks spread over the video, the 2-step model the rest, through
+    one shared KV cache. 1280x720 at 24 fps; a block is 32 frames."""
+    CATEGORY = "StrideAR"
+    FUNCTION = "generate"
+    RETURN_TYPES = ("IMAGE", "FLOAT")
+    RETURN_NAMES = ("images", "fps")
+    FPS = 24.0
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "prompt": ("STRING", {"multiline": True, "default": "A papercraft coral reef full of colorful fish"}),
+            "k": ("INT", {"default": 2, "min": 1, "max": 999, "display_name": "k (quality)", "tooltip": "How many blocks the 4-step model generates. Higher is slower; 2 is the fastest setting."}),
+            "seconds": ("FLOAT", {"default": 31.9, "min": 1.2, "max": 600.0, "step": 0.1, "tooltip": "Video length, rounded to whole blocks of 32 frames (1.33 s). 15.9 and 31.9 are the tested lengths."}),
+            "seed": ("INT", {"default": 42, "min": 0, "max": 0xffffffffffffffff}),
+            "weights": (_weights_choices("longlive"), {"default": "longlive", "tooltip": "A folder under models/stridear."}),
+            "keep_loaded": ("BOOLEAN", {"default": True, "tooltip": "Keep the models loaded for the next run."}),
+        }}
+
+    def generate(self, prompt, k, seconds, seed, weights, keep_loaded):
+        problem = _stridear_problem()
+        if problem:
+            raise RuntimeError(problem)
+        from stridear import blocks_for_seconds, uniform_k
+        if not prompt.strip():
+            raise ValueError("StrideAR needs a prompt")
+        blocks = blocks_for_seconds("longlive", seconds)
+        k = min(k, blocks)  # a short video has fewer blocks than k
+        anchors = uniform_k(k, blocks)
+        weights = _weights_path(weights, "longlive")
+
+        mm.unload_all_models()
+        torch.cuda.empty_cache()
+        bar = comfy.utils.ProgressBar(blocks)
+
+        def tick():
+            bar.update(1)
+            mm.throw_exception_if_processing_interrupted()
+
+        with torch.inference_mode(False), torch.no_grad():  # as in the Krea node: match the stridear CLI
+            engine = _model(weights, False, "longlive")
+            torch.cuda.reset_peak_memory_stats()
+            start = time.perf_counter()
+            frames, latents, block_seconds = _generate_longlive(engine, prompt, anchors, blocks, seed, tick)
+            elapsed = time.perf_counter() - start
+        diffusion = sum(block_seconds)
+        peak = torch.cuda.max_memory_allocated() / 2**30
+        logging.info(f"StrideAR LongLive: {len(frames)} frames, k={k}, seed={seed}, diffusion {diffusion:.1f} s "
+                     f"({len(frames) / diffusion:.1f} fps), with VAE decode {elapsed:.1f} s, peak GPU memory {peak:.1f} GiB, "
+                     f"loads so far {_load_count}")
+        del engine, latents
+        if keep_loaded:
+            torch.cuda.empty_cache()
+        else:
+            _free()
+        return (frames.float().div_(255.0), self.FPS)
+
+
 class SpecARGenerate(StrideARGenerate):
     """Old node id, kept so saved workflows still load; hidden from the node menu."""
     DEPRECATED = True
 
 
-NODE_CLASS_MAPPINGS = {"StrideARGenerate": StrideARGenerate, "SpecARGenerate": SpecARGenerate}
-NODE_DISPLAY_NAME_MAPPINGS = {"StrideARGenerate": "StrideAR Generate", "SpecARGenerate": "StrideAR Generate (old SpecAR id)"}
+NODE_CLASS_MAPPINGS = {"StrideARGenerate": StrideARGenerate, "StrideARGenerateLongLive": StrideARGenerateLongLive,
+                       "SpecARGenerate": SpecARGenerate}
+NODE_DISPLAY_NAME_MAPPINGS = {"StrideARGenerate": "StrideAR Generate", "StrideARGenerateLongLive": "StrideAR Generate (LongLive 2.0)",
+                              "SpecARGenerate": "StrideAR Generate (old SpecAR id)"}
