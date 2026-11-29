@@ -18,6 +18,13 @@ python main.py
 
 `stridear` pins exact library versions, including torch, so use a separate environment. The download is about 46 GB.
 
+This node needs `stridear` 0.2.0 or newer. If you installed an earlier one, upgrade it in the same environment and restart
+ComfyUI:
+
+```bash
+pip install --upgrade "stridear[krea] @ git+https://github.com/statite-ai/StrideAR"
+```
+
 ## Use
 
 1. Open http://127.0.0.1:8188. If ComfyUI runs on a remote GPU machine, first run `ssh -L 8188:127.0.0.1:8188 user@your-gpu-machine` on your own computer.

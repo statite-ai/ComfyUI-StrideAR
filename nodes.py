@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""StrideAR text-to-video node. It calls the installed `stridear` package and patches it only at runtime, in this process."""
+"""StrideAR text-to-video node. It calls the installed `stridear` package through its Python interface (StrideAR README,
+"Use from Python") and changes nothing inside it."""
 import gc
-import importlib.util
+import importlib.metadata
 import logging
 import os
-import sys
 import time
+import types
 
 import comfy.model_management as mm
 import comfy.utils
@@ -14,22 +15,38 @@ import torch
 
 FPS = 16.0
 HIGH_VRAM_GIB = 75    # an "80 GB" H100 reports about 79.6 GiB
-_loaded = None        # (weights, low_vram, model): one model set stays loaded between runs
+_loaded = None        # (weights, low_vram, loaded models): one model set stays loaded between runs
 _load_count = 0
+MIN_STRIDEAR = (0, 2, 0)
 MISSING_PACKAGE = (
     "StrideAR needs the `stridear` package, and ComfyUI-Manager does not install it because it pins exact library "
     "versions, including torch. In a separate Python environment, from the ComfyUI folder, run:\n"
     '    pip install -r requirements.txt "stridear[krea] @ git+https://github.com/statite-ai/StrideAR"\n'
     "then restart ComfyUI. Full steps: https://github.com/statite-ai/ComfyUI-StrideAR#install"
 )
+OLD_PACKAGE = (
+    "This StrideAR node needs `stridear` 0.2.0 or newer, and version {found} is installed. In the Python environment "
+    "ComfyUI runs in, run:\n"
+    '    pip install --upgrade "stridear[krea] @ git+https://github.com/statite-ai/StrideAR"\n'
+    "then restart ComfyUI."
+)
 
 
-def _has_stridear():
-    return importlib.util.find_spec("stridear") is not None
+def _stridear_problem():
+    """None when a new enough `stridear` is installed, otherwise the message to show."""
+    try:
+        found = importlib.metadata.version("stridear")
+    except importlib.metadata.PackageNotFoundError:
+        return MISSING_PACKAGE
+    numbers = []
+    for part in found.split(".")[:3]:
+        digits = part[:len(part) - len(part.lstrip("0123456789"))]   # "0rc1" -> "0"
+        numbers.append(int(digits or 0))
+    return OLD_PACKAGE.format(found=found) if tuple(numbers) < MIN_STRIDEAR else None
 
 
-if not _has_stridear():
-    logging.warning(MISSING_PACKAGE)
+if _stridear_problem():
+    logging.warning(_stridear_problem())
 
 
 def _pinned(tensor):
@@ -105,65 +122,19 @@ def _free():
     torch.cuda.empty_cache()
 
 
-def _import_krea(weights):
-    """Import the Krea code without changing what `import utils` means for ComfyUI or any other custom node.
-
-    ComfyUI's top-level `utils` is imported first, and the Krea code asks for `utils.scheduler` and `utils.wan_wrapper`.
-    Registering exactly those two names satisfies Krea and leaves ComfyUI's package and its search path untouched.
-    """
-    import stridear
-    vendor = os.path.join(os.path.dirname(stridear.__file__), "_vendor", "krea")
-    if vendor not in sys.path:
-        sys.path.append(vendor)  # last, so these modules cannot shadow anything; model_krea skips its own insert
-    os.environ["MODEL_FOLDER"] = weights
-    import stridear.model_krea as krea
-    for name in ("scheduler", "wan_wrapper"):
-        full = f"utils.{name}"
-        if full not in sys.modules:
-            spec = importlib.util.spec_from_file_location(full, os.path.join(vendor, "utils", f"{name}.py"))
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[full] = module
-            try:
-                spec.loader.exec_module(module)
-            except BaseException:
-                del sys.modules[full]
-                raise
-    # wan_wrapper copies MODEL_FOLDER at import, so a new weights folder has to be written back to both modules.
-    sys.modules["settings"].MODEL_FOLDER = weights
-    sys.modules["utils.wan_wrapper"].MODEL_FOLDER = weights
-    return krea
-
-
 def _load_krea(weights, low_vram):
-    krea = _import_krea(weights)
-    load_text_encoder, load_wan_wrapper = krea.load_text_encoder, krea.load_wan_wrapper
-    swaps = {}
-
-    def load_t5_off_gpu():  # encoding takes a moment, so T5 should not hold GPU memory for the whole video
-        text_encoder = load_text_encoder()
-        swaps["t5"] = _Swap(text_encoder)
-        return text_encoder
-
-    def load_transformer(*args, **kw):
-        krea.DEV = "cpu" if low_vram else "cuda"
-        try:
-            wrapper = load_wan_wrapper(*args, **kw)
-        finally:
-            krea.DEV = "cuda"
-        for block in wrapper.model.blocks:  # fuse_projections copied these into to_qkv and forward only reads to_qkv
+    from stridear.model_krea import Models
+    # The text encoder only encodes the prompt, so it never stays on the GPU. With offload the transformers are loaded
+    # into RAM as well and only the active one is copied to the GPU.
+    models = Models(weights, transformer_device="cpu" if low_vram else "cuda", text_encoder_device="cpu")
+    t5_swap = _Swap(models.text_encoder)
+    for wrapper in (models.target, models.drafter):
+        for block in wrapper.model.blocks:  # loading fused these into to_qkv and forward only reads to_qkv
             del block.self_attn.q, block.self_attn.k, block.self_attn.v
-        torch.cuda.empty_cache()
-        return wrapper
-
-    krea.load_text_encoder, krea.load_wan_wrapper = load_t5_off_gpu, load_transformer
-    try:
-        model = krea.Models(weights)
-    finally:
-        krea.load_text_encoder, krea.load_wan_wrapper = load_text_encoder, load_wan_wrapper
-    model.t5_swap = swaps["t5"]
+    torch.cuda.empty_cache()
     if low_vram:
-        _exclusive([model.target, model.drafter])
-    return model
+        _exclusive([models.target, models.drafter])
+    return types.SimpleNamespace(models=models, t5_swap=t5_swap, embeds=(None, None))   # embeds: (prompt, its embeddings)
 
 
 def _model(weights, low_vram):
@@ -181,10 +152,10 @@ def _model(weights, low_vram):
 
 def _generate(model, prompt, anchors, blocks, seed, tick):
     from stridear.model_krea import StrideARSession
-    if getattr(model, "embeds", (None,))[0] != prompt:
+    if model.embeds[0] != prompt:
         start = time.perf_counter()
         model.t5_swap.activate()
-        embeds = model.encode_prompts([prompt])[prompt]
+        embeds = model.models.encode_prompts([prompt])[prompt]
         model.t5_swap.evict()
         model.embeds = (prompt, embeds)
         logging.info(f"StrideAR prompt encoded in {time.perf_counter() - start:.3f} s")
@@ -194,7 +165,8 @@ def _generate(model, prompt, anchors, blocks, seed, tick):
         event.synchronize()
         frames.append(pixels.cpu().add_(1.0).mul_(0.5).clamp_(0.0, 1.0))
 
-    session = StrideARSession(model, prompt, seed, blocks, anchors, prompt_embeds=model.embeds[1], frame_callback=on_frames)
+    session = StrideARSession(model.models, prompt, seed, blocks, anchors, prompt_embeds=model.embeds[1],
+                              frame_callback=on_frames)
     for _ in range(blocks):
         session.generate_block()
         tick()
@@ -259,10 +231,10 @@ class StrideARGenerate:
         }}
 
     def generate(self, prompt, k, seconds, seed, weights, keep_loaded, low_vram_offload):
-        if not _has_stridear():
-            raise ModuleNotFoundError(MISSING_PACKAGE)
-        from stridear import uniform_k
-        from stridear.cli import blocks_for_seconds
+        problem = _stridear_problem()
+        if problem:
+            raise RuntimeError(problem)
+        from stridear import blocks_for_seconds, uniform_k
         if not prompt.strip():
             raise ValueError("StrideAR needs a prompt")
         blocks = blocks_for_seconds("krea", seconds)
