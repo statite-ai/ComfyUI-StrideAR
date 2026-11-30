@@ -184,7 +184,7 @@ def _generate(model, prompt, anchors, blocks, seed, tick):
 
 def _generate_longlive(engine, prompt, anchors, blocks, seed, tick):
     """Returns (uint8 frames [N, 720, 1280, 3], latents, seconds per block)."""
-    latents, frames, block_seconds = engine.generate(prompt, anchors, blocks, seed, block_callback=lambda block: tick())
+    latents, frames, block_seconds = engine.generate(prompt, anchors, blocks, seed, block_callback=lambda block: tick(block.index + 1))
     return torch.from_numpy(frames), latents, block_seconds
 
 
@@ -321,8 +321,8 @@ class StrideARGenerateLongLive:
         torch.cuda.empty_cache()
         bar = comfy.utils.ProgressBar(blocks)
 
-        def tick():
-            bar.update(1)
+        def tick(done):  # blocks finished so far, from stridear.Block.index
+            bar.update_absolute(done)
             mm.throw_exception_if_processing_interrupted()
 
         with torch.inference_mode(False), torch.no_grad():  # as in the Krea node: match the stridear CLI
