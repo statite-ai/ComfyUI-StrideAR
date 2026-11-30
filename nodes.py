@@ -17,7 +17,8 @@ FPS = 16.0
 HIGH_VRAM_GIB = 75    # an "80 GB" H100 reports about 79.6 GiB
 _loaded = None        # (weights, low_vram, backbone, loaded models): one model set stays loaded between runs
 _load_count = 0
-MIN_STRIDEAR = (0, 2, 0)
+MIN_STRIDEAR = (0, 2, 0)            # the Krea node
+MIN_STRIDEAR_LONGLIVE = (0, 3, 0)   # the LongLive node: the first version with LongLive's block_callback
 MISSING_PACKAGE = (
     "StrideAR needs the `stridear` package, and ComfyUI-Manager does not install it because it pins exact library "
     "versions, including torch. In a separate Python environment, from the ComfyUI folder, run:\n"
@@ -26,14 +27,14 @@ MISSING_PACKAGE = (
     "Full steps: https://github.com/statite-ai/ComfyUI-StrideAR#install"
 )
 OLD_PACKAGE = (
-    "This StrideAR node needs `stridear` 0.2.0 or newer, and version {found} is installed. In the Python environment "
+    "This StrideAR node needs `stridear` {needed} or newer, and version {found} is installed. In the Python environment "
     "ComfyUI runs in, run:\n"
-    '    pip install --upgrade "stridear[krea] @ git+https://github.com/statite-ai/StrideAR"\n'
-    "(stridear[longlive] in a LongLive environment), then restart ComfyUI."
+    '    pip install --upgrade "stridear[{extra}] @ git+https://github.com/statite-ai/StrideAR"\n'
+    "then restart ComfyUI."
 )
 
 
-def _stridear_problem():
+def _stridear_problem(minimum=MIN_STRIDEAR, extra="krea"):
     """None when a new enough `stridear` is installed, otherwise the message to show."""
     try:
         found = importlib.metadata.version("stridear")
@@ -43,7 +44,9 @@ def _stridear_problem():
     for part in found.split(".")[:3]:
         digits = part[:len(part) - len(part.lstrip("0123456789"))]   # "0rc1" -> "0"
         numbers.append(int(digits or 0))
-    return OLD_PACKAGE.format(found=found) if tuple(numbers) < MIN_STRIDEAR else None
+    if tuple(numbers) < minimum:
+        return OLD_PACKAGE.format(found=found, needed=".".join(map(str, minimum)), extra=extra)
+    return None
 
 
 if _stridear_problem():
@@ -303,7 +306,7 @@ class StrideARGenerateLongLive:
         }}
 
     def generate(self, prompt, k, seconds, seed, weights, keep_loaded):
-        problem = _stridear_problem()
+        problem = _stridear_problem(MIN_STRIDEAR_LONGLIVE, "longlive")
         if problem:
             raise RuntimeError(problem)
         from stridear import blocks_for_seconds, uniform_k

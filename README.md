@@ -36,7 +36,8 @@ stridear download --backbone longlive --weights models/stridear/longlive
 python main.py
 ```
 
-The download is about 51 GB. Add **StrideAR Generate (LongLive 2.0)** from the node menu and connect it to Create Video
+The LongLive node needs `stridear` 0.3.0 or newer (the Krea node works with 0.2.0). The download is about 51 GB. Add
+**StrideAR Generate (LongLive 2.0)** from the node menu and connect it to Create Video
 and Save Video the same way as in the StrideAR template; there is no LongLive template yet. It makes 1280x720 video at
 24 fps, text-to-video only. `k` is the number of blocks the 4-step model generates (default 2), and `seconds` is rounded
 to whole blocks of 1.33 s (31.9 s and 15.9 s are the tested lengths).
