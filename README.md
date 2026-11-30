@@ -1,7 +1,7 @@
 # ComfyUI-StrideAR
 
-Runs [StrideAR](https://github.com/statite-ai/StrideAR) text-to-video on Krea Realtime 14B in ComfyUI. It adds one node,
-**StrideAR Generate**, and calls the installed `stridear` package.
+Runs [StrideAR](https://github.com/statite-ai/StrideAR) text-to-video in ComfyUI. It adds two nodes, **StrideAR Generate**
+(Krea Realtime 14B) and **StrideAR Generate (LongLive 2.0)** (LongLive-2.0 5B), and calls the installed `stridear` package.
 
 Project page: [statite.ai/stridear](https://statite.ai/stridear/) · Paper: [PDF](https://statite.ai/stridear/stridear.pdf) · Earlier preprint: [PDF](https://statite.ai/stridear/specar.pdf) · Code: [statite-ai/StrideAR](https://github.com/statite-ai/StrideAR)
 
@@ -24,6 +24,33 @@ ComfyUI:
 ```bash
 pip install --upgrade "stridear[krea] @ git+https://github.com/statite-ai/StrideAR"
 ```
+
+### LongLive 2.0
+
+LongLive needs different library versions from Krea, so it gets its own environment in the same ComfyUI folder:
+
+```bash
+python3.11 -m venv .venv-longlive && source .venv-longlive/bin/activate
+pip install -r requirements.txt "stridear[longlive] @ git+https://github.com/statite-ai/StrideAR"
+stridear download --backbone longlive --weights models/stridear/longlive
+python main.py
+```
+
+The LongLive node needs `stridear` 0.3.0 or newer (the Krea node works with 0.2.0). The download is about 51 GB. Add
+**StrideAR Generate (LongLive 2.0)** from the node menu and connect it to Create Video
+and Save Video the same way as in the StrideAR template; there is no LongLive template yet. It makes 1280x720 video at
+24 fps, text-to-video only. `k` is the number of blocks the 4-step model generates (default 2), and `seconds` is rounded
+to whole blocks of 1.33 s (31.9 s and 15.9 s are the tested lengths).
+
+Measured for a 31.9 s video at k = 2:
+
+| GPU | Attention | Diffusion | With VAE decode | Peak GPU memory |
+|---|---|---|---|---|
+| H100 | FlashAttention 3 | 21.5 s (35.5 fps) | 68.6 s | 73.9 GiB |
+| A100 80 GB | FlashAttention 2 | 55.5 s (13.8 fps) | 148.3 s | 73.8 GiB |
+
+On both GPUs the node's latents matched the `stridear` package's own latents bit for bit for three videos (31.9 s at
+k = 2 and k = 5, 15.9 s at k = 2). There is no low-VRAM mode for LongLive.
 
 ## Use
 
